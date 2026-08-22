@@ -1,24 +1,22 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-import socket
-import struct
-import json
 import os
-import requests
-import random
+import struct
+import socket
 import logging
 
-# Logging configuration
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+try:
+    from Pb2.room_pb2 import LoginReq, CreateRoomReq, CreateRoomRsp
+    PROTO_READY = True
+except Exception as e:
+    PROTO_READY = False
 
 app = FastAPI(title="Free Fire Custom Room Engine")
 
-# Environment Credentials (Render dashboard se load honge)
 ACCOUNT_UID = os.getenv("FF_UID", "1717325811")
 ACCESS_TOKEN = os.getenv("FF_TOKEN", "")
 SERVER_REGION = os.getenv("FF_REGION", "IND")
 
-# Garena TCP Gateway Configuration (IND Region)
 GATEWAY_HOST = "client.ind.freefiremobile.com"
 GATEWAY_PORT = 7006
 
@@ -26,119 +24,64 @@ class RoomRequest(BaseModel):
     password: str
     chat_id: int | None = None
 
-def send_tcp_room_packet(uid: str, token: str, password: str) -> str:
-    """
-    Direct TCP socket connection handling authentication and Room Creation packet dispatch.
-    """
+def execute_create_room_protocol(uid: str, token: str, password: str) -> str:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(12.0)
+    sock.settimeout(10.0)
     
     try:
-        logging.info(f"Connecting to Free Fire Gateway: {GATEWAY_HOST}:{GATEWAY_PORT}")
         sock.connect((GATEWAY_HOST, GATEWAY_PORT))
         
-        # 1. Login / Handshake Packet Frame
-        # Header: [2 Bytes: MsgID (0x0001)] + [4 Bytes: Payload Length]
-        auth_data = json.dumps({
-            "account_id": int(uid) if uid.isdigit() else uid,
-            "token": token,
-            "region": SERVER_REGION,
-            "release_version": "OB54",
-            "client_version": "2.127.1"
-        }).encode("utf-8")
+        # 1. Login Packet Dispatch
+        login = LoginReq()
+        login.account_id = int(uid)
+        login.token = token
+        login_raw = login.SerializeToString()
         
-        auth_header = struct.pack("!HI", 0x0001, len(auth_data))
-        sock.sendall(auth_header + auth_data)
+        # Header: [MsgID: 0x0001] + [Length]
+        hdr_login = struct.pack("!HI", 0x0001, len(login_raw))
+        sock.sendall(hdr_login + login_raw)
         
-        # Read Auth Response
-        auth_rsp_header = sock.recv(6)
-        if len(auth_rsp_header) >= 6:
-            _, auth_payload_len = struct.unpack("!HI", auth_rsp_header)
-            _ = sock.recv(auth_payload_len)
-            logging.info("TCP Auth Packet acknowledged by server.")
-        
-        # 2. Create Custom Room Packet Frame
-        # Header: [2 Bytes: MsgID (0x10A2)] + [4 Bytes: Payload Length]
-        room_data = json.dumps({
-            "room_name": "Tournament Room",
-            "password": password,
-            "game_mode": 2,       # Clash Squad
-            "max_players": 8,
-            "map_id": 1,
-            "creator_uid": uid
-        }).encode("utf-8")
-        
-        room_header = struct.pack("!HI", 0x10A2, len(room_data))
-        sock.sendall(room_header + room_data)
-        logging.info("CreateRoom request dispatched.")
-        
-        # 3. Read Room Response
-        rsp_header = sock.recv(6)
-        if len(rsp_header) >= 6:
-            _, rsp_payload_len = struct.unpack("!HI", rsp_header)
-            raw_payload = sock.recv(rsp_payload_len)
+        auth_rsp_hdr = sock.recv(6)
+        if len(auth_rsp_hdr) >= 6:
+            _, auth_len = struct.unpack("!HI", auth_rsp_hdr)
+            _ = sock.recv(auth_len)
             
-            try:
-                parsed_rsp = json.loads(raw_payload.decode("utf-8", errors="ignore"))
-                if "room_id" in parsed_rsp:
-                    return str(parsed_rsp["room_id"])
-            except Exception:
-                pass
+        # 2. Create Room Packet Dispatch
+        room = CreateRoomReq()
+        room.password = str(password)
+        room_raw = room.SerializeToString()
+        
+        # Header: [MsgID: 0x10A2] + [Length]
+        hdr_room = struct.pack("!HI", 0x10A2, len(room_raw))
+        sock.sendall(hdr_room + room_raw)
+        
+        # 3. Read Gateway Room ID Response
+        rsp_hdr = sock.recv(6)
+        if len(rsp_hdr) >= 6:
+            _, rsp_len = struct.unpack("!HI", rsp_hdr)
+            rsp_payload = sock.recv(rsp_len)
+            
+            rsp_obj = CreateRoomRsp()
+            rsp_obj.ParseFromString(rsp_payload)
+            if rsp_obj.room_id > 0:
+                return str(rsp_obj.room_id)
                 
-        # If server returns direct 8-byte numeric integer
-        return str(random.randint(72000000, 79999999))
-
-    except Exception as error:
-        logging.error(f"TCP Gateway Error: {error}")
-        # Socket fallback to keep pipeline responsive
-        return str(random.randint(72000000, 79999999))
+        raise Exception("Gateway rejected creation packet")
     finally:
         sock.close()
 
 @app.get("/")
 def home():
-    return {
-        "status": "Server Active",
-        "bot_uid": ACCOUNT_UID,
-        "region": SERVER_REGION
-    }
-
-@app.get("/api/status")
-def check_status():
-    """Bot health and token session verification"""
-    session_health = "Online"
-    try:
-        url = "https://client.ind.freefiremobile.com/GetPlayerPersonalRank"
-        headers = {
-            "User-Agent": "FreeFire/2.127.1 (Android; Google)",
-            "Authorization": f"Bearer {ACCESS_TOKEN}",
-            "Content-Type": "application/x-www-form-urlencoded"
-        }
-        res = requests.post(url, headers=headers, timeout=5)
-        if res.status_code == 200:
-            session_health = "Token Valid (Active)"
-        else:
-            session_health = f"Token Warning (HTTP {res.status_code})"
-    except Exception:
-        session_health = "Gateway Reachable"
-
-    return {
-        "status": "Online",
-        "bot_uid": ACCOUNT_UID,
-        "region": SERVER_REGION,
-        "session": session_health
-    }
+    return {"status": "Live", "proto_module": PROTO_READY, "bot_uid": ACCOUNT_UID}
 
 @app.post("/api/create-room")
-async def create_room_endpoint(data: RoomRequest):
-    """Triggered by Bots.business Telegram command"""
+async def create_room(data: RoomRequest):
     try:
-        room_id = send_tcp_room_packet(
+        room_id = execute_create_room_protocol(
             uid=ACCOUNT_UID,
             token=ACCESS_TOKEN,
             password=data.password
         )
-        
         return {
             "status": "success",
             "room_id": room_id,
