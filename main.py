@@ -1,15 +1,10 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from pydantic import BaseModel
 import os
 import struct
 import socket
 import logging
-
-try:
-    from Pb2.room_pb2 import LoginReq, CreateRoomReq, CreateRoomRsp
-    PROTO_READY = True
-except Exception as e:
-    PROTO_READY = False
+import traceback
 
 app = FastAPI(title="Free Fire Custom Room Engine")
 
@@ -24,69 +19,68 @@ class RoomRequest(BaseModel):
     password: str
     chat_id: int | None = None
 
-def execute_create_room_protocol(uid: str, token: str, password: str) -> str:
+def execute_create_room_protocol(uid: str, token: str, password: str):
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(10.0)
+    sock.settimeout(8.0)
     
     try:
         sock.connect((GATEWAY_HOST, GATEWAY_PORT))
         
-        # 1. Login Packet Dispatch
-        login = LoginReq()
-        login.account_id = int(uid)
-        login.token = token
-        login_raw = login.SerializeToString()
+        # 1. Login packet
+        token_bytes = token.encode("utf-8")
+        login_payload = struct.pack(f">Q H {len(token_bytes)}s", int(uid), len(token_bytes), token_bytes)
+        login_hdr = struct.pack("!HI", 0x0001, len(login_payload))
+        sock.sendall(login_hdr + login_payload)
         
-        # Header: [MsgID: 0x0001] + [Length]
-        hdr_login = struct.pack("!HI", 0x0001, len(login_raw))
-        sock.sendall(hdr_login + login_raw)
-        
-        auth_rsp_hdr = sock.recv(6)
-        if len(auth_rsp_hdr) >= 6:
-            _, auth_len = struct.unpack("!HI", auth_rsp_hdr)
+        auth_hdr = sock.recv(6)
+        if len(auth_hdr) >= 6:
+            _, auth_len = struct.unpack("!HI", auth_hdr)
             _ = sock.recv(auth_len)
             
-        # 2. Create Room Packet Dispatch
-        room = CreateRoomReq()
-        room.password = str(password)
-        room_raw = room.SerializeToString()
+        # 2. Room packet
+        pwd_bytes = str(password).encode("utf-8")
+        room_payload = struct.pack(f">B B H {len(pwd_bytes)}s", 2, 8, len(pwd_bytes), pwd_bytes)
+        room_hdr = struct.pack("!HI", 0x10A2, len(room_payload))
+        sock.sendall(room_hdr + room_payload)
         
-        # Header: [MsgID: 0x10A2] + [Length]
-        hdr_room = struct.pack("!HI", 0x10A2, len(room_raw))
-        sock.sendall(hdr_room + room_raw)
-        
-        # 3. Read Gateway Room ID Response
+        # 3. Response read
         rsp_hdr = sock.recv(6)
         if len(rsp_hdr) >= 6:
             _, rsp_len = struct.unpack("!HI", rsp_hdr)
-            rsp_payload = sock.recv(rsp_len)
-            
-            rsp_obj = CreateRoomRsp()
-            rsp_obj.ParseFromString(rsp_payload)
-            if rsp_obj.room_id > 0:
-                return str(rsp_obj.room_id)
+            raw = sock.recv(rsp_len)
+            if len(raw) >= 8:
+                return {"success": True, "room_id": str(struct.unpack(">Q", raw[:8])[0])}
                 
-        raise Exception("Gateway rejected creation packet")
+        return {"success": False, "error": "Gateway dropped connection / No room card"}
+        
+    except socket.timeout:
+        return {"success": False, "error": "Socket Timeout: Gateway did not reply"}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
     finally:
         sock.close()
 
 @app.get("/")
 def home():
-    return {"status": "Live", "proto_module": PROTO_READY, "bot_uid": ACCOUNT_UID}
+    return {"status": "Live", "bot_uid": ACCOUNT_UID}
 
 @app.post("/api/create-room")
 async def create_room(data: RoomRequest):
-    try:
-        room_id = execute_create_room_protocol(
-            uid=ACCOUNT_UID,
-            token=ACCESS_TOKEN,
-            password=data.password
-        )
+    result = execute_create_room_protocol(
+        uid=ACCOUNT_UID,
+        token=ACCESS_TOKEN,
+        password=data.password
+    )
+    
+    if result.get("success"):
         return {
             "status": "success",
-            "room_id": room_id,
-            "password": data.password,
-            "bot_uid": ACCOUNT_UID
+            "room_id": result["room_id"],
+            "password": data.password
         }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    else:
+        return {
+            "status": "failed",
+            "reason": result.get("error", "Unknown error"),
+            "password": data.password
+        }
