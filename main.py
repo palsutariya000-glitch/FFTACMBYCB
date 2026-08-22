@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from pydantic import BaseModel
+from Pb2 import MajorLOginrEq_pb2, MajorLOginrEs_pb2, PorTs_pb2
 import os
 import socket
 import struct
