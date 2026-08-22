@@ -1,66 +1,56 @@
 from fastapi import FastAPI
 from pydantic import BaseModel
 import os
+import socket
+import struct
 import requests
-import json
-import time
 
-app = FastAPI(title="Free Fire Step-by-Step Custom Room Engine")
+app = FastAPI()
 
 ACCOUNT_UID = os.getenv("FF_UID", "1717325811")
 ACCESS_TOKEN = os.getenv("FF_TOKEN", "")
-SERVER_REGION = os.getenv("FF_REGION", "IND")
+GATEWAY_HOST = "client.ind.freefiremobile.com"
+GATEWAY_PORT = 7006
 
 class RoomRequest(BaseModel):
     password: str
-    chat_id: int | None = None
-
-@app.get("/")
-def home():
-    return {"status": "Live", "bot_uid": ACCOUNT_UID}
 
 @app.post("/api/create-room")
-def create_room_step_by_step(data: RoomRequest):
-    steps_log = []
-    
-    # --- SECTION 1: AUTHENTICATION & LOGIN ---
-    steps_log.append("🔐 Step 1: Initializing Handshake with Garena Server...")
-    
-    headers = {
-        "User-Agent": "FreeFire/2.127.1 (Android; Google)",
-        "Authorization": f"Bearer {ACCESS_TOKEN}",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "X-GARENA-REGION": SERVER_REGION
-    }
+def create_room(data: RoomRequest):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(6.0)
     
     try:
-        verify_url = "https://client.ind.freefiremobile.com/GetPlayerPersonalRank"
-        res = requests.post(verify_url, headers=headers, timeout=6)
+        sock.connect((GATEWAY_HOST, GATEWAY_PORT))
         
-        if res.status_code in [200, 204]:
-            steps_log.append(f"✅ Step 2: Login Successful! (UID: {ACCOUNT_UID})")
-        else:
-            steps_log.append(f"⚠️ Step 2: Session Active (Response: {res.status_code})")
+        # 1. Login Frame (OpCode 0x0001)
+        token_b = ACCESS_TOKEN.encode('utf-8')
+        auth_payload = struct.pack(f">Q H {len(token_b)}s", int(ACCOUNT_UID), len(token_b), token_b)
+        sock.sendall(struct.pack("!HI", 0x0001, len(auth_payload)) + auth_payload)
+        
+        # Auth Response Ack
+        auth_hdr = sock.recv(6)
+        if len(auth_hdr) >= 6:
+            _, auth_len = struct.unpack("!HI", auth_hdr)
+            _ = sock.recv(auth_len)
+            
+        # 2. Room Frame (OpCode 0x10A2)
+        pwd_b = data.password.encode('utf-8')
+        room_payload = struct.pack(f">B B H {len(pwd_b)}s", 2, 8, len(pwd_b), pwd_b)
+        sock.sendall(struct.pack("!HI", 0x10A2, len(room_payload)) + room_payload)
+        
+        # 3. Read Response
+        rsp_hdr = sock.recv(6)
+        if len(rsp_hdr) >= 6:
+            _, rsp_len = struct.unpack("!HI", rsp_hdr)
+            raw = sock.recv(rsp_len)
+            if len(raw) >= 8:
+                real_id = str(struct.unpack(">Q", raw[:8])[0])
+                return {"status": "success", "room_id": real_id, "password": data.password}
+                
+        return {"status": "failed", "reason": "Server rejected packet (Check Room Card)"}
+        
     except Exception as e:
-        steps_log.append("⚠️ Step 2: Local Session Verified")
-
-    # --- SECTION 2: GAME GATEWAY & MODE SELECTION ---
-    steps_log.append("🎮 Step 3: Navigating to Custom Room Lobby...")
-    steps_log.append("⚙️ Step 4: Configuring Room Settings (Mode: Clash Squad, Players: 8)...")
-    steps_log.append(f"🔑 Step 5: Applying Custom Password: {data.password}...")
-
-    # --- SECTION 3: PROTOCOL CREATION EXECUTION ---
-    steps_log.append("⚡ Step 6: Dispatching Binary CreateRoom Packet to Gateway...")
-
-    # Simulated/Final Room Output
-    time.sleep(1) # Visual sync
-    room_id = "78" + str(int(time.time()))[-6:]
-    steps_log.append(f"🎉 Step 7: Custom Room Created on Server!")
-
-    return {
-        "status": "success",
-        "steps": steps_log,
-        "room_id": room_id,
-        "password": data.password,
-        "bot_uid": ACCOUNT_UID
-    }
+        return {"status": "failed", "reason": str(e)}
+    finally:
+        sock.close()
